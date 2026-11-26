@@ -95,6 +95,8 @@ export interface SearchOptions {
   maxMatches?: number;
   /** Cooperative cancellation signal checked during long scans. */
   signal?: AbortSignal;
+  /** Deadline and abort checkpoint, called once per work unit. */
+  checkpoint?: () => void;
 }
 
 export interface SearchResult {
@@ -145,6 +147,7 @@ export function searchContent(
     maxWork,
     maxMatches,
     signal,
+    checkpoint,
   } = options;
 
   // Multiline mode: search entire content as one string
@@ -168,12 +171,14 @@ export function searchContent(
       maxWork,
       maxMatches,
       signal,
+      checkpoint,
     });
   }
 
   let work = 0;
   const chargeWork = (amount = 1): void => {
     if (signal?.aborted) throw new ExecutionAbortedError();
+    checkpoint?.();
     work += amount;
     if (maxWork !== undefined && work > maxWork) {
       throw new ExecutionLimitError(
@@ -537,6 +542,7 @@ function searchContentMultiline(
     maxWork?: number;
     maxMatches?: number;
     signal?: AbortSignal;
+    checkpoint?: () => void;
   },
 ): SearchResult {
   const {
@@ -558,11 +564,13 @@ function searchContentMultiline(
     maxWork,
     maxMatches,
     signal,
+    checkpoint,
   } = options;
 
   let work = 0;
   const chargeWork = (amount = 1): void => {
     if (signal?.aborted) throw new ExecutionAbortedError();
+    checkpoint?.();
     work += amount;
     if (maxWork !== undefined && work > maxWork) {
       throw new ExecutionLimitError(

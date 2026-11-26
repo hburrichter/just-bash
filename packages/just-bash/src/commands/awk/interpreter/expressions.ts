@@ -380,6 +380,7 @@ async function callUserFunction(
   args: AwkExpr[],
 ): Promise<AwkValue> {
   assertAwkDefenseContext(ctx, "user function call");
+  ctx.checkpoint();
   // Check recursion depth limit
   ctx.currentRecursionDepth++;
   if (ctx.currentRecursionDepth > ctx.maxRecursionDepth) {

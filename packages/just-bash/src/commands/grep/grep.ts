@@ -1,4 +1,5 @@
 import { decodeBytesToUtf8 } from "../../encoding.js";
+import { createCommandCheckpoint } from "../../execution-scope.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type { UserRegex } from "../../regex/index.js";
@@ -492,6 +493,8 @@ export const grepCommand: RuntimeCommand = {
       };
     }
 
+    const checkpoint = createCommandCheckpoint(ctx.executionScope, "grep");
+
     // If no files and stdin is provided (including empty string), read from
     // stdin. grep runs regex over text — decode bytes to UTF-8 so multibyte
     // codepoints match `.` / character classes correctly.
@@ -512,6 +515,7 @@ export const grepCommand: RuntimeCommand = {
         maxWork: getMatcherWorkLimit(ctx),
         maxMatches: ctx.limits.maxArrayElements,
         signal: ctx.signal,
+        checkpoint,
       });
       if (quietMode) {
         return { stdout: "", stderr: "", exitCode: result.matched ? 0 : 1 };
@@ -701,6 +705,7 @@ export const grepCommand: RuntimeCommand = {
               content = await ctx.fs.readFile(filePath);
             }
 
+            checkpoint();
             // File-level preFilter: skip searchContent entirely when no needle exists in file.
             // Avoids content.split("\n") and all per-line work for the common zero-match case.
             if (preFilter && !invertMatch) {
@@ -741,6 +746,7 @@ export const grepCommand: RuntimeCommand = {
               maxWork: getMatcherWorkLimit(ctx),
               maxMatches: ctx.limits.maxArrayElements,
               signal: ctx.signal,
+              checkpoint,
             });
 
             return { file, result };

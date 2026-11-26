@@ -490,6 +490,22 @@ export function createCommandExecutionBudget(
   return Object.freeze(budget);
 }
 
+/**
+ * Build the per-iteration checkpoint for a command's synchronous loops. Those
+ * loops never yield to the event loop, so the dispatch deadline timer cannot
+ * fire until they finish. The first call and every 64th call check the
+ * deadline and abort signal, which keeps the per-iteration cost negligible.
+ */
+export function createCommandCheckpoint(
+  budget: CommandExecutionBudget | undefined,
+  site: string,
+): () => void {
+  let calls = 0;
+  return () => {
+    if ((calls++ & 63) === 0) budget?.throwIfAborted(site);
+  };
+}
+
 /** Release a checked pipeline intermediate without exposing refund authority
  * through the ExecutionScope capability supplied to custom commands. */
 export function relinquishPipelineOutput(

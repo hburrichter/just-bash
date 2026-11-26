@@ -11,7 +11,10 @@ import {
   unsafeBytesFromLatin1,
   utf8ByteLength,
 } from "../../encoding.js";
-import type { ResourceLease } from "../../execution-scope.js";
+import {
+  createCommandCheckpoint,
+  type ResourceLease,
+} from "../../execution-scope.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
@@ -320,6 +323,7 @@ export async function executeSearch(
       maxWork: ctx.limits.maxLoopIterations,
       maxMatches: ctx.limits.maxArrayElements,
       signal: ctx.signal,
+      checkpoint: createCommandCheckpoint(ctx.executionScope, "rg"),
     });
 
     if (options.quiet) {
@@ -1117,6 +1121,7 @@ async function searchFiles(
   collectedErrors: string,
   kResetGroup?: number,
 ): Promise<ExecResult> {
+  const checkpoint = createCommandCheckpoint(ctx.executionScope, "rg");
   let stdout = "";
   let anyMatch = false;
   const errors = new BoundedStringBuilder(
@@ -1189,6 +1194,7 @@ async function searchFiles(
             maxWork: ctx.limits.maxLoopIterations,
             maxMatches: ctx.limits.maxArrayElements,
             signal: ctx.signal,
+            checkpoint,
           });
 
           // JSON formatting below needs the source after this task ends, so
@@ -1233,6 +1239,7 @@ async function searchFiles(
           regex.lastIndex = 0;
           let lineOffset = 0;
           for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+            checkpoint();
             const line = lines[lineIdx];
             regex.lastIndex = 0;
             const submatches: JsonSubmatch[] = [];
