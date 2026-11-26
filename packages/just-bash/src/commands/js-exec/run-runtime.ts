@@ -10,12 +10,14 @@ import {
   RunTimeoutError,
 } from "run";
 import { combineAbortSignals } from "../../abort-signals.js";
+import type { ExecutionScope } from "../../execution-scope.js";
 import {
   sanitizeErrorMessage,
   sanitizeHostErrorMessage,
 } from "../../fs/sanitize-error.js";
 import { mapToRecord } from "../../helpers/env.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
+import { ExecutionAbortedError } from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
 import { _clearFiniteTimeout, _setTimeoutIfFinite } from "../../timers.js";
@@ -690,6 +692,7 @@ async function executeWithRunInner(
   abortSignal: AbortSignal | undefined,
   deadline: number,
   deadlineSignal: AbortSignal,
+  pendingMutations: Set<Promise<unknown>>,
 ): Promise<ExecResult> {
   // run accounts for the SharedArrayBuffer inside the invocation budget and
   // adds framing space to host-function arguments. Leave bounded headroom
@@ -784,6 +787,7 @@ async function executeWithRunInner(
   const attempt = async <T>(
     operation: () => Promise<T>,
     sanitize = sanitizeErrorMessage,
+    pending?: Set<Promise<unknown>>,
   ): Promise<HostResult<T>> => {
     if (requestedExitCode !== undefined) {
       return { error: "process.exit() already requested", ok: false };
@@ -791,15 +795,18 @@ async function executeWithRunInner(
     if (!consumeBridgeRequest()) {
       return { error: bridgeLimitMessage, ok: false };
     }
+    const call = DefenseInDepthBox.runUntrustedAsync(operation);
+    pending?.add(call);
     try {
-      return {
-        ok: true,
-        value: await DefenseInDepthBox.runUntrustedAsync(operation),
-      };
+      return { ok: true, value: await call };
     } catch (error) {
       return { ok: false, error: sanitize(getErrorMessage(error)) };
+    } finally {
+      pending?.delete(call);
     }
   };
+  const mutate = <T>(operation: () => Promise<T>) =>
+    attempt(operation, sanitizeErrorMessage, pendingMutations);
   const toFileData = (data: unknown): string | Uint8Array => {
     if (typeof data === "string") return data;
     if (!Array.isArray(data) || data.length > maxBridgePayloadBytes) {
@@ -895,12 +902,12 @@ async function executeWithRunInner(
               return Buffer.from(data).toString("base64");
             }),
           fsWrite: (path: string, data: unknown) =>
-            attempt(
+            mutate(
               async () =>
                 await ctx.fs.writeFile(resolve(path), toFileData(data)),
             ),
           fsAppend: (path: string, data: unknown) =>
-            attempt(
+            mutate(
               async () =>
                 await ctx.fs.appendFile(resolve(path), toFileData(data)),
             ),
@@ -915,27 +922,27 @@ async function executeWithRunInner(
           fsReaddir: (path: string) =>
             attempt(async () => await ctx.fs.readdir(resolve(path))),
           fsMkdir: (path: string, recursive: boolean) =>
-            attempt(
+            mutate(
               async () => await ctx.fs.mkdir(resolve(path), { recursive }),
             ),
           fsRm: (path: string, recursive: boolean, force: boolean) =>
-            attempt(
+            mutate(
               async () => await ctx.fs.rm(resolve(path), { force, recursive }),
             ),
           fsExists: (path: string) =>
             attempt(async () => await ctx.fs.exists(resolve(path))),
           fsSymlink: (target: string, path: string) =>
-            attempt(async () => await ctx.fs.symlink(target, resolve(path))),
+            mutate(async () => await ctx.fs.symlink(target, resolve(path))),
           fsReadlink: (path: string) =>
             attempt(async () => await ctx.fs.readlink(resolve(path))),
           fsChmod: (path: string, mode: number) =>
-            attempt(async () => await ctx.fs.chmod(resolve(path), mode)),
+            mutate(async () => await ctx.fs.chmod(resolve(path), mode)),
           fsRealpath: (path: string) =>
             attempt(async () => await ctx.fs.realpath(resolve(path))),
           fsRename: (from: string, to: string) =>
-            attempt(async () => await ctx.fs.mv(resolve(from), resolve(to))),
+            mutate(async () => await ctx.fs.mv(resolve(from), resolve(to))),
           fsCopy: (from: string, to: string) =>
-            attempt(async () => await ctx.fs.cp(resolve(from), resolve(to))),
+            mutate(async () => await ctx.fs.cp(resolve(from), resolve(to))),
           stdout: (value: string) => appendOutput("stdout", value),
           stderr: (value: string) => appendOutput("stderr", value),
           async fetch(
@@ -1282,6 +1289,12 @@ export async function executeWithRun(
       stdout: "",
     };
   }
+  // The dispatcher stops waiting for this command at the execution deadline
+  // plus its cleanup grace.
+  const abandonedAt =
+    Date.now() +
+    (ctx.executionScope?.remainingTimeMs() ?? Number.POSITIVE_INFINITY) +
+    ctx.limits.maxExtensionCleanupTimeMs;
   const timeoutController = new AbortController();
   const deadline =
     ctx.limits.maxJsTimeoutMs === Number.POSITIVE_INFINITY
@@ -1295,8 +1308,10 @@ export async function executeWithRun(
     ctx.signal,
     timeoutController.signal,
   );
+  const pendingMutations = new Set<Promise<unknown>>();
+  let result: ExecResult;
   try {
-    return await enqueue(
+    result = await enqueue(
       async () =>
         await executeWithRunInner(
           options,
@@ -1304,6 +1319,7 @@ export async function executeWithRun(
           combinedAbort.signal,
           deadline,
           timeoutController.signal,
+          pendingMutations,
         ),
       combinedAbort.signal,
     );
@@ -1318,5 +1334,73 @@ export async function executeWithRun(
   } finally {
     combinedAbort.cleanup();
     _clearFiniteTimeout(timeout);
+  }
+  if (pendingMutations.size === 0 || ctx.signal?.aborted) return result;
+  // run settles at the guest deadline without waiting for the host call the
+  // guest is blocked in. Let a filesystem change finish before the next
+  // command reads the filesystem, but not past cancellation of this command.
+  // Waiting here rather than in the queued operation keeps a slow call from
+  // holding the process-wide js-exec queue.
+  const limitMs = Math.min(ctx.limits.maxJsTimeoutMs, RUN_MAX_LIMIT_VALUE);
+  const drained = await settlePendingMutations(
+    pendingMutations,
+    ctx.signal,
+    limitMs,
+    Date.now() + limitMs > abandonedAt,
+  );
+  if (drained !== "expired") return result;
+  // Later commands, including those of a parent that ran js-exec through
+  // ctx.exec (timeout, custom commands), must not read a filesystem that is
+  // still changing, so end the whole execution. Like a command cancelled by
+  // the dispatcher, it reports only why it ended.
+  const error = new ExecutionAbortedError(
+    "",
+    truncateUtf8(
+      `js-exec: filesystem operation still running ${limitMs}ms after the script stopped\n`,
+      ctx.limits.maxOutputSize,
+    ),
+  );
+  (ctx.executionScope as ExecutionScope | undefined)?.poisonAfterAbort(error);
+  throw error;
+}
+
+type DrainOutcome = "settled" | "aborted" | "expired";
+
+async function settlePendingMutations(
+  pending: ReadonlySet<Promise<unknown>>,
+  signal: AbortSignal | undefined,
+  limitMs: number,
+  outlastsDispatcher: boolean,
+): Promise<DrainOutcome> {
+  // Native await and a plain resolver, not Promise.race (raceCancellation):
+  // these calls can settle after the execution has ended, and the defense box
+  // reports each Promise.prototype.then callback that runs after that.
+  let finish!: (outcome: DrainOutcome) => void;
+  const outcome = new Promise<DrainOutcome>((resolve) => {
+    finish = resolve;
+  });
+  const onAbort = () => finish("aborted");
+  signal?.addEventListener("abort", onAbort, { once: true });
+  // A wait that outlasts the dispatcher must not keep the process alive after
+  // exec() has returned. One that ends sooner must, or exec() never resolves
+  // when nothing else holds the event loop.
+  const timer = _setTimeoutIfFinite(() => finish("expired"), limitMs, {
+    unref: outlastsDispatcher,
+  });
+  void (async () => {
+    for (const call of [...pending]) {
+      try {
+        await call;
+      } catch {
+        // attempt() reports the rejection; only settlement matters here.
+      }
+    }
+    finish("settled");
+  })();
+  try {
+    return await outcome;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    _clearFiniteTimeout(timer);
   }
 }

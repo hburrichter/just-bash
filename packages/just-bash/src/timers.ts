@@ -44,11 +44,13 @@ export interface FiniteTimeoutHandle {
 /**
  * Schedule a configured deadline without overflowing the host timer. Positive
  * Infinity means no deadline; longer finite delays are advanced in native-safe
- * chunks so they retain their actual duration.
+ * chunks so they retain their actual duration. With `unref`, a pending timer
+ * does not keep a Node process alive; browser timers have no such handle.
  */
 export function _setTimeoutIfFinite(
   callback: Parameters<typeof globalThis.setTimeout>[0],
   delay: number,
+  options: { unref?: boolean } = {},
 ): FiniteTimeoutHandle | undefined {
   if (delay === Number.POSITIVE_INFINITY) return undefined;
   const boundCallback = bindTimerCallback(callback) as () => void;
@@ -66,6 +68,7 @@ export function _setTimeoutIfFinite(
       if (handle.remainingMs > 0) schedule();
       else boundCallback();
     }, chunk);
+    if (options.unref && typeof handle.timer === "object") handle.timer.unref();
   };
   schedule();
   return handle;
